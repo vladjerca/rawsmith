@@ -1,0 +1,5 @@
+extends: travel_v1
+checkpoint: checkpoints/mood_lut/last.pt
+mood: natural
+look_strength: 3.0
+highlights: 0.6

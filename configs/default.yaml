@@ -1,0 +1,10 @@
+checkpoint: checkpoints/baseline/best.pt
+portrait: true
+retouch: 0.5
+min_face_px: 80
+jpeg_quality: 95
+workers: 8
+color_space: srgb
+lut_backend: torch
+finish: 0.0
+finish_exposure: 0.0

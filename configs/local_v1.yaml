@@ -1,0 +1,2 @@
+extends: travel_v1
+checkpoint: checkpoints/local/best.pt

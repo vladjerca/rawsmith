@@ -1,0 +1,52 @@
+# rawsmith dev ledger
+
+Working log for whoever builds on this next. Facts, numbers and decisions; newest at the bottom of each section.
+
+## Goal
+
+Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative colour, subjects separated from the background, highlights pulled down hard with texture kept, sets that read evenly. No burned faces or skies.
+
+## How the shipped model was built
+
+- **Pairs:** 11,128 RAW and edit pairs found across the author's archive; 928 picked for training by aesthetic score, at most about three per scene. Aligned to the edit (`data_prep/build_dataset.py`), 768 px short edge, 16-bit linear input.
+- **Split by shoot:** train 786, validation 80, test 62. The test set is one whole shoot.
+- **Model:** image-adaptive 3D LUT (3 basis LUTs, 33 nodes, log-encoded input) plus a bilateral grid (16x16x8 cells of 3x4 colour transforms), HDRNet-style (`models/local_grade.py`).
+- **Moods:** 5 looks from k-means on each edit's look relative to a neutral render: moody warm, bright airy, moody teal, natural, golden. Each has its own residual LUT (trained at 10x the learning rate) and a grid embedding. A look picker could not beat always-natural on held-out picks (31/70 against 29/70), so `natural` is the default.
+- **Regions:** SegFormer-B2 ADE20K gives sky (class 2) and person (class 12) maps; three grids (background, sky, person) blend by those maps. Initialised so the expanded model starts identical (max difference 1.2e-7).
+- **Test colour error (Delta E 2000):** local 10.19, + render fixes 9.83, moods 9.48, regions 9.44 (evaluator without clipping); 9.673 with highlight recovery and texture (clipped evaluator, baseline 9.736 on the same evaluator).
+
+## Render-only steps (training is unchanged by these)
+
+- **Headroom decode** (`data_prep/raw_decoder.py`): rawpy's default decode clipped red and blue at white balance before the sensor clipped. On one photo the sensor had 0.0% clipped red, the decode 13.0%. Now decoded in camera space with no clipping, rebuilt where the sensor clipped, converted with the camera matrix (mean difference from the old decode on normal pixels about 0.0001), capped at 4x white.
+- **Clipped-channel rebuild:** channel trust fades from 75% to 97% of the clip level; colour comes from the nearest unclipped, lit pixels (push-pull fill at 1/4 resolution); very bright, clipped areas fade toward their brightest channel.
+- **Highlight recovery** (`models/recovery.py`): guided-filter base of log luma, base above 0.5 linear compressed toward 0.92, detail kept.
+- **Highlight guard:** global gain search so the 99th percentile stays at or below 0.95 and the median at or below 0.55. It must judge on the clamped thumbnail; seeing the extra range dropped gain to its 0.35 floor and darkened whole photos.
+- **Texture** 0.3, tuned on validation: midtone texture against the author's edits 0.65 to 0.82, bright areas 0.75 to 0.91.
+- **Series exposure** 0.7 (`pipeline/series.py`): series by 90 s gaps and light jumps over 1.5 EV. Matches final graded brightness, not camera exposure (matching camera exposure made the spread worse, 8.0 to 9.2). Spread inside series 7.2 to 2.2 on 0-255. Raising stops when the burned share would grow by more than 25%.
+- **Vignette** 0.15, keeps mean brightness, spares highlights, kept off people, shared per series. Validation 11.81 to 11.70, test 9.67 to 9.72 (the test shoot has no vignette in its edits). The author's vignette is mostly a per-shoot choice (spread between shoots 0.117, inside a shoot 0.073).
+- **Black and white:** score = low-key share - 2.5 x colour story (90th-percentile chroma) - 0.5 x flat grey share + 0.1; best of each series if over 0.1, at most 5% of a shoot. Calibrated by eye; only one black-and-white edit exists in the training set.
+
+## Tried and dropped
+
+- rawpy Blend highlight mode: pale arc across bright skies. Reconstruct mode: purple and yellow patches.
+- Switching rebuild rules by which channels clipped: patchy skin. Weighting borrowed colour toward the brightest neighbours: teal sky arc. Fading toward the channel mean: lowered blue below its clip.
+- Favourite-weighted training (6x, 40x): no colour gain.
+- Output-side highlight pull on skin: matte, foundation-like faces. It now skips people.
+- A finishing step (contrast and saturation curve): the author called it burned.
+
+## Verified vs not verified
+
+- Verified on one 227-photo shoot: 0 burned photos, exposure matches the approved version within 10 levels on most photos, arm and sky gradients smooth at 1:1.
+- Not verified: the headroom decoder on the test split (the archive drive was offline); black-and-white picks against the author's taste; the creative `.cube` looks beyond one shoot.
+
+## Next steps
+
+- Speed: about 2.8 s a photo against 0.8 s before the highlight work. The rebuild (2 s of CPU) can run on clipped areas only, at lower resolution; the series pass grades each preview about 10 times and can reuse grades.
+- Move the region-map and mood-clustering scripts into the repo.
+- Colour strength is still below the author's (chroma 7.6 against 13.7 on the test split), and the engine runs about 6 L darker in the centre than the author's edits.
+
+## Gotchas
+
+- Numba caches compiled functions by module name; after renaming the package, delete `__pycache__` or worker processes fail with the old module name.
+- A worker pool needs a `__main__` guard in scripts, and scripts that start workers cannot run from stdin.
+- The grader's analysis step (1/8 of full size) is a parameter; small previews need step 1 or the model sees a 64 px thumbnail.

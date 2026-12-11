@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.claude/
+weights/
+checkpoints/
+.DS_Store
+*.photo-auto-cache.json
+.photo-auto-cache.json
+*.nbi
+*.nbc
