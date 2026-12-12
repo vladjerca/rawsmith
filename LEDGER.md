@@ -53,7 +53,7 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 ## Verified vs not verified
 
 - Verified on one 227-photo shoot: 0 burned photos, exposure matches the approved version within 10 levels on most photos, arm and sky gradients smooth at 1:1.
-- Not verified: the headroom decoder on the test split (the archive drive was offline); black-and-white picks against the author's taste; the creative `.cube` looks beyond one shoot.
+- Not verified: the headroom decoder on the test split (the archive drive was offline); the highlight detail step on the test split or on any other shoot; black-and-white picks against the author's taste; the creative `.cube` looks beyond one shoot.
 
 ## Next steps
 
