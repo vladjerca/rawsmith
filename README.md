@@ -20,7 +20,7 @@ uv sync
 5. **Matches exposure across each series**, so a set reads evenly before colour work, the way you would sync exposure in Lightroom. A photo is never lifted into burned highlights.
 6. **Adds texture and a vignette** shaped after the training edits, shared across each series and kept off people near the frame edge (`rawsmith/pipeline/tone.py`).
 7. **Spots black-and-white opportunities:** pools of light in deep shadow with little colour story. Those photos also get a black-and-white version in `Edits/Black & White/` (`rawsmith/pipeline/bw.py`).
-8. **Calms red skin and retouches portraits** (skin, eyes, teeth). Skin is eased only when a face is redder than faces in the training edits (`rawsmith/pipeline/skin.py`) and writes JPEGs with the original EXIF.
+8. **Calms red skin and retouches portraits** (skin, eyes, teeth). Skin is eased only when a face is redder than faces in the training edits (`rawsmith/pipeline/skin.py`). The whites of the eyes get lighter and lose their colour cast (`rawsmith/pipeline/eyes.py`) and writes JPEGs with the original EXIF.
 
 ## Profiles
 
@@ -37,6 +37,7 @@ Profiles live in `configs/`. The CLI uses `recover_v1` unless `--profile` says o
 | `vignette` | Corner darkening at full need; 0.15 by default |
 | `black_and_white` | Also write black-and-white versions of the best candidates |
 | `creative_look`, `creative_strength` | A `.cube` look on top, from `configs/looks/` |
+| `eye_whites` | How far the whites of the eyes are lightened and neutralised, 0 to 1 |
 | `memory_share` | Share of the free RAM a run may use, 0.5 by default; it sets how many photos run at once |
 | `retouch` | Portrait retouch strength, 0 to 1 |
 

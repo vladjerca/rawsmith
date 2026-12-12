@@ -4,8 +4,8 @@ import numpy as np
 IRIS_EV = 0.25
 IRIS_VIBRANCE = 0.08
 IRIS_WARMTH = 0.01
-SCLERA_TEETH_EV = 0.10
-SCLERA_TEETH_DESAT = 0.12
+TEETH_EV = 0.10
+TEETH_DESAT = 0.12
 
 
 def srgb_to_linear(x):
@@ -51,8 +51,8 @@ def enhance_iris(rgb, face_px):
     return np.clip(out + np.array([IRIS_WARMTH, IRIS_WARMTH / 2, -IRIS_WARMTH], np.float32), 0, 1)
 
 
-def clean_sclera_teeth(rgb):
-    return desaturate_warm(exposure(rgb, SCLERA_TEETH_EV), SCLERA_TEETH_DESAT)
+def clean_teeth(rgb):
+    return desaturate_warm(exposure(rgb, TEETH_EV), TEETH_DESAT)
 
 
 def frequency_separation(rgb, face_px, strength):
@@ -81,5 +81,5 @@ def retouch_face(crop, masks, face_px, strength, skin_residual=None):
     else:
         out = skin_residual(crop, masks.skin, strength)
     out = blend(out, enhance_iris(out, face_px), masks.iris, strength)
-    out = blend(out, clean_sclera_teeth(out), np.maximum(masks.sclera, masks.teeth), strength)
+    out = blend(out, clean_teeth(out), masks.teeth, strength)
     return out

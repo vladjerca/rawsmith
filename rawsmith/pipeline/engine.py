@@ -34,6 +34,7 @@ from rawsmith.models.lut_mlx import apply_lut_mlx
 from rawsmith.pipeline.finish import finish
 from rawsmith.models.residual_unet import ResidualUNet, apply_residual
 from rawsmith.models.retouch_ops import retouch_face
+from rawsmith.pipeline.eyes import brighten_eye_whites
 from rawsmith.pipeline.exporter import MetadataCopier, write_jpeg
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -223,7 +224,7 @@ def retouch_capped(crop, masks, strength, skin_residual):
     return np.clip(crop + cv2.resize(delta, (w, h), interpolation=cv2.INTER_LINEAR), 0, 1)
 
 
-def apply_portrait(graded, parser, strength, skin_residual=None, person=None):
+def apply_portrait(graded, parser, strength, skin_residual=None, person=None, eye_whites=0.0):
     preview_scale = 1600 / max(graded.shape[:2])
     preview = cv2.resize(graded, None, fx=preview_scale, fy=preview_scale, interpolation=cv2.INTER_AREA)
     faces = parser.detect((preview * 255).astype(np.uint8))
@@ -235,6 +236,7 @@ def apply_portrait(graded, parser, strength, skin_residual=None, person=None):
     for masks in parser.parse(graded, boxes):
         x0, y0, x1, y1 = masks.box
         graded[y0:y1, x0:x1] = retouch_capped(graded[y0:y1, x0:x1], masks, strength, skin_residual)
+        brighten_eye_whites(graded[y0:y1, x0:x1], masks.sclera, eye_whites)
         count += 1
     return graded, count
 
@@ -404,7 +406,7 @@ class Engine:
                 handle.release()
                 image = finish(image, self.settings.profile.get("finish", 0.0), exposure_strength=self.settings.profile.get("finish_exposure", 0.0))
                 if self.portrait:
-                    image, faces = apply_portrait(image, self.parser, self.settings.retouch, self.skin_residual, analysis.get("person"))
+                    image, faces = apply_portrait(image, self.parser, self.settings.retouch, self.skin_residual, analysis.get("person"), self.settings.profile.get("eye_whites", 0.0))
                     with stats_lock:
                         stats["faces"] += faces
                 dest.parent.mkdir(parents=True, exist_ok=True)
