@@ -28,6 +28,7 @@ from rawsmith.pipeline.bw import bw_score, pick_bw, to_black_and_white
 from rawsmith.pipeline.creative import CreativeLook
 from rawsmith.pipeline.memory import wait_for_memory, workers_for_budget
 from rawsmith.pipeline.series import SERIES_MAX_SHIFT_EV, group_series, read_shots, series_targets
+from rawsmith.pipeline.skin import ease_red_skin
 from rawsmith.pipeline.tone import LUMA, add_vignette, pull_highlights, restore_texture, snap_outline, vignette_need
 from rawsmith.models.lut_mlx import apply_lut_mlx
 from rawsmith.pipeline.finish import finish
@@ -84,7 +85,7 @@ def upsample_rows(image, size, top, bottom):
 class Grader:
     def __init__(self, checkpoint, device, backend="torch", mood=None, look_strength=1.0, highlights=0.0, creative=None, creative_strength=0.8, recover=0.0, texture=0.0, vignette=0.0):
         self.model, ckpt = load_checkpoint(checkpoint, device)
-        self._gpu_lock = threading.Lock()
+        self._gpu_lock = threading.RLock()
         self.highlights = highlights
         self.texture = texture
         self.vignette = vignette
@@ -120,6 +121,10 @@ class Grader:
 
     @torch.no_grad()
     def analyse(self, linear16, scale=1.0, analysis_step=8):
+        with self._gpu_lock:
+            return self._analyse(linear16, scale, analysis_step)
+
+    def _analyse(self, linear16, scale, analysis_step):
         """Everything about a frame that does not depend on its exposure: region maps, colour tables, the highlight
         guard's gain and the highlight recovery base. The series pass grades each preview many times and reuses this."""
         unit = lambda frame: frame.float() * (scale / 65535)
@@ -167,12 +172,13 @@ class Grader:
         image = restore_texture(image, self.texture, out=image)
         image = add_vignette(image, self.vignette, person, vignette_need_override, out=image)
         if self.creative is not None:
-            image = self.creative(image, torch.from_numpy(person)[None, None] if person is not None else None)
+            with self._gpu_lock:
+                image = self.creative(image, torch.from_numpy(person)[None, None] if person is not None else None)
         return image
 
     def _grade_rows(self, full, unit, size, lut, grid, maps, coeffs, gain):
-        """Grades a frame in bands of rows on the GPU. Callers hold the GPU lock: the GPU works on one frame at a time
-        anyway, and letting every thread queue its own bands multiplies the GPU memory pool."""
+        """Grades a frame in bands of rows on the GPU. Callers hold the GPU lock: threads sharing Metal while one frees
+        its memory pool can abort the process, and queueing every frame's bands at once multiplies that pool."""
         height, width = size
         image = np.empty((height, width, 3), np.float32)
         for top in range(0, height, GRADE_ROWS):
@@ -217,13 +223,14 @@ def retouch_capped(crop, masks, strength, skin_residual):
     return np.clip(crop + cv2.resize(delta, (w, h), interpolation=cv2.INTER_LINEAR), 0, 1)
 
 
-def apply_portrait(graded, parser, strength, skin_residual=None):
+def apply_portrait(graded, parser, strength, skin_residual=None, person=None):
     preview_scale = 1600 / max(graded.shape[:2])
     preview = cv2.resize(graded, None, fx=preview_scale, fy=preview_scale, interpolation=cv2.INTER_AREA)
     faces = parser.detect((preview * 255).astype(np.uint8))
     if not faces:
         return graded, 0
     boxes = [tuple(round(v / preview_scale) for v in face) for face in faces]
+    graded = ease_red_skin(graded, boxes, person)
     count = 0
     for masks in parser.parse(graded, boxes):
         x0, y0, x1, y1 = masks.box
@@ -390,11 +397,14 @@ class Engine:
             while (item := encode_queue.get()) is not None:
                 raw, dest, handle = item
                 exposure_scale, need, black_and_white = plan.get(str(raw), (1.0, None, False))
-                image = self.grader(handle.attach(), handle.scale, vignette_need_override=need, exposure_scale=exposure_scale)
+                frame = handle.attach()
+                analysis = self.grader.analyse(frame, handle.scale)
+                image = self.grader(frame, handle.scale, analysis=analysis, vignette_need_override=need, exposure_scale=exposure_scale)
+                del frame
                 handle.release()
                 image = finish(image, self.settings.profile.get("finish", 0.0), exposure_strength=self.settings.profile.get("finish_exposure", 0.0))
                 if self.portrait:
-                    image, faces = apply_portrait(image, self.parser, self.settings.retouch, self.skin_residual)
+                    image, faces = apply_portrait(image, self.parser, self.settings.retouch, self.skin_residual, analysis.get("person"))
                     with stats_lock:
                         stats["faces"] += faces
                 dest.parent.mkdir(parents=True, exist_ok=True)

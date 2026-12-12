@@ -24,6 +24,7 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 - **Texture** 0.3, tuned on validation: midtone texture against the author's edits 0.65 to 0.82, bright areas 0.75 to 0.91.
 - **Series exposure** 0.7 (`pipeline/series.py`): series by 90 s gaps and light jumps over 1.5 EV. Matches final graded brightness, not camera exposure (matching camera exposure made the spread worse, 8.0 to 9.2). Spread inside series 7.2 to 2.2 on 0-255. Raising stops when the burned share would grow by more than 25%.
 - **Vignette** 0.15, keeps mean brightness, spares highlights, kept off people, shared per series. Validation 11.81 to 11.70, test 9.67 to 9.72 (the test shoot has no vignette in its edits). The author's vignette is mostly a per-shoot choice (spread between shoots 0.117, inside a shoot 0.073).
+- **Skin redness** (`pipeline/skin.py`): faces came out at a median Lab a* of 23 against 17 in 537 faces of the author's edits. Switching steps off showed about two thirds of the excess in the learned base LUT, the rest in the look at strength 3 and the grids; highlights and texture add none. Skin on people is eased toward 18, after which the median is 18.2. This corrects the output; the cure is training with a skin term.
 - **Black and white:** score = low-key share - 2.5 x colour story (90th-percentile chroma) - 0.5 x flat grey share + 0.1; best of each series if over 0.1, at most 5% of a shoot. Calibrated by eye; only one black-and-white edit exists in the training set.
 
 ## Speed and memory
@@ -50,11 +51,14 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 
 ## Next steps
 
+- Retrain with skin scored on its own, then check whether the skin step still has work to do.
+- Auto-framing: learn crop and rotation from the alignment between each RAW and its edit.
 - Move the region-map and mood-clustering scripts into the repo.
 - Colour strength is still below the author's (chroma 7.6 against 13.7 on the test split), and the engine runs about 6 L darker in the centre than the author's edits.
 
 ## Gotchas
 
+- Keep all GPU work behind the grader's lock. A full run died without a message while one thread analysed a frame and another graded; with the lock the same run finished. The cause was not proven.
 - Numba caches compiled functions by module name; after renaming the package, delete `__pycache__` or worker processes fail with the old module name.
 - A worker pool needs a `__main__` guard in scripts, and scripts that start workers cannot run from stdin.
 - The grader's analysis step (1/8 of full size) is a parameter; small previews need step 1 or the model sees a 64 px thumbnail.

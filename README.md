@@ -20,7 +20,7 @@ uv sync
 5. **Matches exposure across each series**, so a set reads evenly before colour work, the way you would sync exposure in Lightroom. A photo is never lifted into burned highlights.
 6. **Adds texture and a vignette** shaped after the training edits, shared across each series and kept off people near the frame edge (`rawsmith/pipeline/tone.py`).
 7. **Spots black-and-white opportunities:** pools of light in deep shadow with little colour story. Those photos also get a black-and-white version in `Edits/Black & White/` (`rawsmith/pipeline/bw.py`).
-8. **Retouches portraits** (skin, eyes, teeth) and writes JPEGs with the original EXIF.
+8. **Calms red skin and retouches portraits** (skin, eyes, teeth). Skin is eased only when a face is redder than faces in the training edits (`rawsmith/pipeline/skin.py`) and writes JPEGs with the original EXIF.
 
 ## Profiles
 
