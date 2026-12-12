@@ -26,8 +26,9 @@ from rawsmith.models.recovery import base_coefficients
 from rawsmith.models.regions import regions_to_weights
 from rawsmith.pipeline.bw import bw_score, pick_bw, to_black_and_white
 from rawsmith.pipeline.creative import CreativeLook
+from rawsmith.pipeline.memory import wait_for_memory, workers_for_budget
 from rawsmith.pipeline.series import SERIES_MAX_SHIFT_EV, group_series, read_shots, series_targets
-from rawsmith.pipeline.tone import LUMA, add_vignette, pull_highlights, restore_texture, vignette_need
+from rawsmith.pipeline.tone import LUMA, add_vignette, pull_highlights, restore_texture, snap_outline, vignette_need
 from rawsmith.models.lut_mlx import apply_lut_mlx
 from rawsmith.pipeline.finish import finish
 from rawsmith.models.residual_unet import ResidualUNet, apply_residual
@@ -66,9 +67,24 @@ class Settings:
     dry_run: bool
 
 
+GRADE_ROWS = 256
+
+
+def upsample_rows(image, size, top, bottom):
+    """Rows top to bottom of a (n, c, h, w) map scaled bilinearly to `size`, without building the full-size map."""
+    h, height = image.shape[2], size[0]
+    y = ((np.arange(top, bottom) + 0.5) * h / height - 0.5).clip(0, h - 1)
+    above = np.floor(y).astype(np.int64)
+    index = lambda rows: torch.from_numpy(rows).to(image.device)
+    mix = torch.from_numpy((y - above).astype(np.float32)).to(image.device)[None, None, :, None]
+    rows = image[:, :, index(above)] * (1 - mix) + image[:, :, index(np.minimum(above + 1, h - 1))] * mix
+    return torch.nn.functional.interpolate(rows, size=(bottom - top, size[1]), mode="bilinear", align_corners=False)
+
+
 class Grader:
     def __init__(self, checkpoint, device, backend="torch", mood=None, look_strength=1.0, highlights=0.0, creative=None, creative_strength=0.8, recover=0.0, texture=0.0, vignette=0.0):
         self.model, ckpt = load_checkpoint(checkpoint, device)
+        self._gpu_lock = threading.Lock()
         self.highlights = highlights
         self.texture = texture
         self.vignette = vignette
@@ -85,80 +101,96 @@ class Grader:
         self.use_mlx = backend == "mlx" and not self.spatial and not self.local
         self.device = device
 
-    def final_brightness(self, preview16, gain=None):
-        """Median luma of a small frame after the whole grade, at this exposure gain (None: the guard's own gain)."""
-        return self.final_stats(preview16, gain)[0]
-
-    def final_stats(self, preview16, gain=None):
+    def final_stats(self, preview16, gain=None, analysis=None):
         """(median luma, share of pixels with a channel above BURN_LEVEL) after the whole grade."""
-        graded = self(preview16, exposure=gain, analysis_step=1)
+        graded = self(preview16, exposure=gain, analysis_step=1, analysis=analysis)
         return float(np.median(graded @ LUMA)), float((graded > BURN_LEVEL).any(-1).mean())
 
-    def gain_for_brightness(self, preview16, base_gain, target, max_shift_ev, steps=7):
+    def gain_for_brightness(self, preview16, base_gain, base_burn, target, max_shift_ev, analysis=None, steps=7):
         """Exposure gain that grades a frame at the target brightness, within max_shift_ev of base_gain. Raising stops
         once the burned share would grow by more than BURN_GROWTH (plus BURN_SLACK), so matching a series never
         blows out a deliberately dark frame's highlights."""
-        burn_limit = self.final_stats(preview16, base_gain)[1] * BURN_GROWTH + BURN_SLACK
+        burn_limit = base_burn * BURN_GROWTH + BURN_SLACK
         lo, hi = math.log2(base_gain) - max_shift_ev, math.log2(base_gain) + max_shift_ev
         for _ in range(steps):
             mid = (lo + hi) / 2
-            brightness, burned = self.final_stats(preview16, 2**mid)
+            brightness, burned = self.final_stats(preview16, 2**mid, analysis)
             lo, hi = (mid, hi) if brightness < target and burned <= burn_limit else (lo, mid)
         return 2 ** lo if lo > math.log2(base_gain) else 2 ** ((lo + hi) / 2)
 
-    def preview_vignette_need(self, preview16, gain):
-        return vignette_need(self(preview16, exposure=gain, analysis_step=1, vignette_need_override=0.0))
-
     @torch.no_grad()
-    def __call__(self, linear16, scale=1.0, exposure=None, analysis_step=8, vignette_need_override=None, exposure_scale=1.0):
+    def analyse(self, linear16, scale=1.0, analysis_step=8):
+        """Everything about a frame that does not depend on its exposure: region maps, colour tables, the highlight
+        guard's gain and the highlight recovery base. The series pass grades each preview many times and reuses this."""
         unit = lambda frame: frame.float() * (scale / 65535)
         full = torch.from_numpy(linear16).permute(2, 0, 1)[None]
         step, half = analysis_step, max(1, analysis_step // 2)
         thumb = torch.nn.functional.interpolate(unit(full[..., ::step, ::step]).clamp(max=1), size=(256, 256), mode="area").to(self.device)
-        gain = torch.ones(1, 1, 1, 1, device=self.device)
-        maps = None
+        guard = torch.ones(1, 1, 1, 1, device=self.device)
+        lut = grid = maps = None
         if self.local:
             if self.model.regions:
                 maps = self.model.segment(unit(full[..., ::half, ::half]).clamp(max=1)).to(self.device)
             lut, grid = self.model.fused(thumb, self.mood, maps)
-            if exposure is None:
-                gain = self.model.highlight_gain(lut, grid, thumb, self.model.region_weights(maps, thumb.shape[-2:]) if maps is not None else None)
-                self.last_gain = float(gain)
-                gain = gain * exposure_scale
-            else:
-                gain = exposure
+            guard = self.model.highlight_gain(lut, grid, thumb, self.model.region_weights(maps, thumb.shape[-2:]) if maps is not None else None)
         elif self.spatial:
             lut, grid, _ = self.model.fused(thumb)
         else:
-            lut, _, gain = self.model.grade_params(thumb)
+            lut, _, guard = self.model.grade_params(thumb)
+        coeffs = self.model.recovery_coeffs(unit(full[..., ::half, ::half]).to(self.device)) if self.local else None
+        return {"lut": lut, "grid": grid, "guard": guard, "maps": maps, "coeffs": coeffs}
+
+    @staticmethod
+    def person_map(maps, image):
+        """Full-size (h, w) person map that follows the edges of the image, or None for models without regions."""
+        return None if maps is None else snap_outline(maps[0, 1].float().cpu().numpy(), image)
+
+    @torch.no_grad()
+    def __call__(self, linear16, scale=1.0, exposure=None, analysis_step=8, vignette_need_override=None, exposure_scale=1.0, analysis=None):
+        unit = lambda frame: frame.float() * (scale / 65535)
+        full = torch.from_numpy(linear16).permute(2, 0, 1)[None]
+        a = analysis if analysis is not None else self.analyse(linear16, scale, analysis_step)
+        lut, grid, maps, coeffs = a["lut"], a["grid"], a["maps"], a["coeffs"]
+        gain = a["guard"]
+        if self.local:
+            self.last_gain = float(gain)
+            gain = gain * exposure_scale if exposure is None else exposure
         if self.use_mlx:
             return apply_lut_mlx(lut[0].cpu().numpy(), np.minimum(linear16.astype(np.float32) * (scale / 65535), 1) * float(gain))
-        height, rows, top = full.shape[2], [], 0
-        full_maps = torch.nn.functional.interpolate(maps.cpu(), size=full.shape[2:], mode="bilinear", align_corners=False) if maps is not None else None
-        coeffs = self.model.recovery_coeffs(unit(full[..., ::half, ::half]).to(self.device)) if self.local else None
-        if coeffs is not None:
-            coeffs = [torch.nn.functional.interpolate(c.cpu(), size=full.shape[2:], mode="bilinear", align_corners=False) for c in coeffs]
-        for band in torch.split(full, 1024, dim=2):
-            if self.local:
-                box = torch.tensor([[top / height, 0.0, (top + band.shape[2]) / height, 1.0]])
-                rows_slice = slice(top, top + band.shape[2])
-                weights = regions_to_weights(full_maps[:, :, rows_slice]).to(self.device) if full_maps is not None else None
-                band_coeffs = [c[:, :, rows_slice].to(self.device) for c in coeffs] if coeffs is not None else None
-                rows.append(self.model.grade(lut, crop_grid(grid, box), unit(band).to(self.device), gain, weights, band_coeffs).cpu())
-                top += band.shape[2]
-                continue
-            graded = shoulder(apply_lut(lut, log_encode(unit(band).clamp(max=1).to(self.device) * gain)))
-            if self.spatial:
-                box = torch.tensor([[top / height, 0.0, (top + band.shape[2]) / height, 1.0]])
-                graded = apply_bilateral_grid(crop_grid(grid, box), graded)
-            rows.append(graded.cpu())
-            top += band.shape[2]
-        person = full_maps[0, 1].numpy() if full_maps is not None else None
-        graded = restore_texture(pull_highlights(torch.cat(rows, dim=2)[0].permute(1, 2, 0).numpy(), self.highlights, protect=person), self.texture)
-        graded = add_vignette(graded, self.vignette, person, vignette_need_override)
+        size = full.shape[2:]
+        with self._gpu_lock:
+            image = self._grade_rows(full, unit, size, lut, grid, maps, coeffs, gain)
+        person = a.get("person")
+        if person is None:
+            person = a["person"] = self.person_map(maps, image)
+        image = pull_highlights(image, self.highlights, protect=person, out=image)
+        image = restore_texture(image, self.texture, out=image)
+        image = add_vignette(image, self.vignette, person, vignette_need_override, out=image)
         if self.creative is not None:
-            graded = self.creative(graded, full_maps[:, 1:2] if full_maps is not None else None)
-        return graded
+            image = self.creative(image, torch.from_numpy(person)[None, None] if person is not None else None)
+        return image
+
+    def _grade_rows(self, full, unit, size, lut, grid, maps, coeffs, gain):
+        """Grades a frame in bands of rows on the GPU. Callers hold the GPU lock: the GPU works on one frame at a time
+        anyway, and letting every thread queue its own bands multiplies the GPU memory pool."""
+        height, width = size
+        image = np.empty((height, width, 3), np.float32)
+        for top in range(0, height, GRADE_ROWS):
+            bottom = min(top + GRADE_ROWS, height)
+            band = unit(full[:, :, top:bottom]).to(self.device)
+            box = torch.tensor([[top / height, 0.0, bottom / height, 1.0]])
+            if self.local:
+                weights = regions_to_weights(upsample_rows(maps, size, top, bottom)) if maps is not None else None
+                band_coeffs = [upsample_rows(c, size, top, bottom) for c in coeffs] if coeffs is not None else None
+                graded = self.model.grade(lut, crop_grid(grid, box), band, gain, weights, band_coeffs)
+            else:
+                graded = shoulder(apply_lut(lut, log_encode(band.clamp(max=1) * gain)))
+                if self.spatial:
+                    graded = apply_bilateral_grid(crop_grid(grid, box), graded)
+            image[top:bottom] = graded[0].permute(1, 2, 0).cpu().numpy()
+        if self.device.type == "mps" and height > 4 * GRADE_ROWS:
+            torch.mps.empty_cache()
+        return image
 
     @staticmethod
     def _mood_index(names, mood, device):
@@ -245,6 +277,8 @@ ENCODE_BACKLOG = 4
 def decode_ahead(pool, jobs, window):
     pending = deque()
     for job in jobs:
+        if pending:
+            wait_for_memory()
         pending.append((job, pool.submit(decode_to_shared, job[0])))
         if len(pending) >= window:
             done, future = pending.popleft()
@@ -278,8 +312,9 @@ class Engine:
         return lambda crop, mask, strength: apply_residual(unet, crop, mask, strength, self.device)
 
     def _plan_shoot(self, raws, stats):
-        """Per RAW path: (exposure scale on top of the highlight guard, shared vignette need or None, also render black and white). Groups
-        the shoot into series first so exposure, vignette and black-and-white picks are decided per series."""
+        """Per RAW path: (exposure scale on top of the highlight guard, shared vignette need or None, also render
+        black and white). Groups the shoot into series first so exposure, vignette and black-and-white picks are
+        decided per series."""
         profile = self.settings.profile
         strength = profile.get("series_exposure", 0.0)
         black_and_white = profile.get("black_and_white", False)
@@ -288,26 +323,38 @@ class Engine:
         shots = read_shots(raws)
         with ProcessPoolExecutor(self.settings.workers) as pool:
             previews = dict(zip([s.path for s in shots], pool.map(series_preview, [s.path for s in shots])))
+        analyses, burns = {}, {}
         for shot in shots:
-            shot.brightness = self.grader.final_brightness(previews[shot.path])
-            shot.gain = self.grader.last_gain
+            analyses[shot.path] = self.grader.analyse(previews[shot.path], analysis_step=1)
+            shot.gain = float(analyses[shot.path]["guard"])
+            shot.brightness, burns[shot.path] = self.grader.final_stats(previews[shot.path], None, analyses[shot.path])
             shot.scene_level = shot.camera_ev + math.log2(max(float(np.median(previews[shot.path].astype(np.float32) @ LUMA)) / 65535, 1e-6))
         series = group_series(shots)
         stats["series"] = sum(len(g) > 1 for g in series)
         exposures = {}
         if strength > 0:
-            exposures = {path: self.grader.gain_for_brightness(previews[path], next(s.gain for s in shots if s.path == path), target, SERIES_MAX_SHIFT_EV) for path, target in series_targets(series, strength).items()}
+            gains = {s.path: s.gain for s in shots}
+            exposures = {path: self.grader.gain_for_brightness(previews[path], gains[path], burns[path], target, SERIES_MAX_SHIFT_EV, analyses[path]) for path, target in series_targets(series, strength).items()}
+        unvignetted = {s.path: self.grader(previews[s.path], exposure=exposures.get(s.path, s.gain), analysis_step=1, vignette_need_override=0.0, analysis=analyses[s.path]) for s in shots} if self.grader.vignette > 0 or black_and_white else {}
         needs = {}
         if self.grader.vignette > 0:
             for group in series:
-                shared = float(np.median([self.grader.preview_vignette_need(previews[s.path], exposures.get(s.path, s.gain)) for s in group]))
+                shared = float(np.median([vignette_need(unvignetted[s.path]) for s in group]))
                 needs.update({s.path: shared for s in group})
         picks = set()
         if black_and_white:
-            scores = {s.path: bw_score(self.grader(previews[s.path], exposure=exposures.get(s.path, s.gain), analysis_step=1, vignette_need_override=needs.get(s.path))) for s in shots}
+            scores = {s.path: bw_score(self._finish_preview(unvignetted[s.path], analyses[s.path], needs.get(s.path))) for s in shots}
             picks = pick_bw(scores, series)
             stats["black_and_white"] = len(picks)
         return {s.path: (exposures[s.path] / s.gain if s.path in exposures else 1.0, needs.get(s.path), s.path in picks) for s in shots}
+
+    def _finish_preview(self, unvignetted, analysis, need):
+        """The steps the grade applies after the vignette-free preview: the shared vignette, then any creative look."""
+        person = analysis["person"]
+        graded = add_vignette(unvignetted, self.grader.vignette, person, need)
+        if self.grader.creative is not None:
+            graded = self.grader.creative(graded, torch.from_numpy(person)[None, None] if person is not None else None)
+        return graded
 
     def run(self, input_dir, output_dir, on_progress=None):
         output_dir = Path(output_dir)
@@ -323,7 +370,9 @@ class Engine:
         if self.settings.dry_run:
             return {"found": len(raws), "to_process": len(jobs), "skipped": len(raws) - len(jobs), "jobs": [str(r) for r, _ in jobs]}
         output_dir.mkdir(parents=True, exist_ok=True)
-        stats = {"processed": 0, "faces": 0, "seconds": 0.0, "skipped": len(raws) - len(jobs)}
+        workers = workers_for_budget(self.settings.workers, self.settings.profile.get("memory_share", 0.5))
+        self.settings = replace(self.settings, workers=workers)
+        stats = {"processed": 0, "faces": 0, "seconds": 0.0, "skipped": len(raws) - len(jobs), "workers": workers}
         start = time.time()
         plan = self._plan_shoot([raw for raw, _ in jobs], stats)
         stats_lock = threading.Lock()
@@ -335,7 +384,7 @@ class Engine:
                 with stats_lock:
                     copiers.append(self._local.meta)
             return self._local.meta
-        encode_queue = queue.Queue(maxsize=ENCODE_BACKLOG)
+        encode_queue = queue.Queue(maxsize=min(ENCODE_BACKLOG, self.settings.workers))
 
         def encoder():
             while (item := encode_queue.get()) is not None:
@@ -360,7 +409,7 @@ class Engine:
                 encode_queue.task_done()
             encode_queue.task_done()
 
-        threads = [threading.Thread(target=encoder, daemon=True) for _ in range(max(2, self.settings.workers))]
+        threads = [threading.Thread(target=encoder, daemon=True) for _ in range(self.settings.workers)]
         for t in threads:
             t.start()
         try:

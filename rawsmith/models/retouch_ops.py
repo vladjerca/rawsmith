@@ -63,9 +63,21 @@ def frequency_separation(rgb, face_px, strength):
     return np.clip(low + strength * (smooth_low - low) + high, 0, 1)
 
 
+def smooth_skin(rgb, skin, face_px, strength):
+    """Frequency separation blended in by the skin mask, run only on the part of the crop that can reach skin."""
+    ys, xs = np.nonzero(skin.any(1))[0], np.nonzero(skin.any(0))[0]
+    if not len(ys):
+        return rgb
+    reach = int(max(2.0, face_px / 60) * 6) + 2
+    box = np.s_[max(0, ys[0] - reach) : ys[-1] + reach + 1, max(0, xs[0] - reach) : xs[-1] + reach + 1]
+    out = rgb.copy()
+    out[box] = blend(rgb[box], frequency_separation(rgb[box], face_px, 0.7), skin[box], strength)
+    return out
+
+
 def retouch_face(crop, masks, face_px, strength, skin_residual=None):
     if skin_residual is None:
-        out = blend(crop, frequency_separation(crop, face_px, 0.7), masks.skin, strength)
+        out = smooth_skin(crop, masks.skin, face_px, strength)
     else:
         out = skin_residual(crop, masks.skin, strength)
     out = blend(out, enhance_iris(out, face_px), masks.iris, strength)

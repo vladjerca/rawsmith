@@ -18,7 +18,7 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 ## Render-only steps (training is unchanged by these)
 
 - **Headroom decode** (`data_prep/raw_decoder.py`): rawpy's default decode clipped red and blue at white balance before the sensor clipped. On one photo the sensor had 0.0% clipped red, the decode 13.0%. Now decoded in camera space with no clipping, rebuilt where the sensor clipped, converted with the camera matrix (mean difference from the old decode on normal pixels about 0.0001), capped at 4x white.
-- **Clipped-channel rebuild:** channel trust fades from 75% to 97% of the clip level; colour comes from the nearest unclipped, lit pixels (push-pull fill at 1/4 resolution); very bright, clipped areas fade toward their brightest channel.
+- **Clipped-channel rebuild:** channel trust fades from 75% to 97% of the clip level; colour comes from bright, even, unclipped areas, split into families from warm to cool; each pixel takes the close ones that also explain what it still shows (a clipped channel must come out at least at the clip). Very bright areas fade toward their brightest channel, and fully where no channel is left.
 - **Highlight recovery** (`models/recovery.py`): guided-filter base of log luma, base above 0.5 linear compressed toward 0.92, detail kept.
 - **Highlight guard:** global gain search so the 99th percentile stays at or below 0.95 and the median at or below 0.55. It must judge on the clamped thumbnail; seeing the extra range dropped gain to its 0.35 floor and darkened whole photos.
 - **Texture** 0.3, tuned on validation: midtone texture against the author's edits 0.65 to 0.82, bright areas 0.75 to 0.91.
@@ -26,12 +26,21 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 - **Vignette** 0.15, keeps mean brightness, spares highlights, kept off people, shared per series. Validation 11.81 to 11.70, test 9.67 to 9.72 (the test shoot has no vignette in its edits). The author's vignette is mostly a per-shoot choice (spread between shoots 0.117, inside a shoot 0.073).
 - **Black and white:** score = low-key share - 2.5 x colour story (90th-percentile chroma) - 0.5 x flat grey share + 0.1; best of each series if over 0.1, at most 5% of a shoot. Calibrated by eye; only one black-and-white edit exists in the training set.
 
+## Speed and memory
+
+- A 227-photo, 33 MP shoot takes 398 s with 3 photos at once and peaks at 16 GB (M5 Max, 64 GB).
+- The render was held back by whole-image temporaries of 130 to 400 MB each, not by arithmetic. Full-size steps now run in row strips, the GPU grades one frame at a time in 256-row bands, and the series pass reuses its analysis.
+- A run costs about 4 GB plus 4 GB per photo in flight. `pipeline/memory.py` sizes it to half the free RAM and holds back new photos while the machine is short.
+- Compare outputs before dithering: error diffusion turns rounding changes into differences of up to 19 levels.
+
 ## Tried and dropped
 
 - rawpy Blend highlight mode: pale arc across bright skies. Reconstruct mode: purple and yellow patches.
 - Switching rebuild rules by which channels clipped: patchy skin. Weighting borrowed colour toward the brightest neighbours: teal sky arc. Fading toward the channel mean: lowered blue below its clip.
 - Favourite-weighted training (6x, 40x): no colour gain.
-- Output-side highlight pull on skin: matte, foundation-like faces. It now skips people.
+- Output-side highlight pull on skin: matte, foundation-like faces. It now skips people, with the person map snapped to picture edges (guided filter); the raw map left a bright halo around hair.
+- Borrowing colour from whatever unclipped pixel is nearest: a blown sky picked up the walls below it and banded cyan and pink.
+- Half-resolution skin smoothing: up to 20 levels off on a few face pixels.
 - A finishing step (contrast and saturation curve): the author called it burned.
 
 ## Verified vs not verified
@@ -41,7 +50,6 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 
 ## Next steps
 
-- Speed: about 2.8 s a photo against 0.8 s before the highlight work. The rebuild (2 s of CPU) can run on clipped areas only, at lower resolution; the series pass grades each preview about 10 times and can reuse grades.
 - Move the region-map and mood-clustering scripts into the repo.
 - Colour strength is still below the author's (chroma 7.6 against 13.7 on the test split), and the engine runs about 6 L darker in the centre than the author's edits.
 

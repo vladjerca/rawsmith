@@ -8,3 +8,4 @@ color_space: srgb
 lut_backend: torch
 finish: 0.0
 finish_exposure: 0.0
+memory_share: 0.5
