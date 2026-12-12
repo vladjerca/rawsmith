@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rawsmith.models.adaptive_lut import AdaptiveLUT, apply_lut, log_encode, shoulder
-from rawsmith.models.recovery import base_coefficients, recovery_multiplier
+from rawsmith.models.recovery import base_coefficients, keep_detail, recovery_multiplier
 from rawsmith.models.regions import RegionSegmenter, regions_to_weights
 from rawsmith.models.svdlut import crop_grid
 
@@ -104,6 +104,7 @@ class LocalGrade(nn.Module):
         self.render_fixes = False
         self.look_strength = 1.0
         self.recover = 0.0
+        self.highlight_detail = 0.0
 
     @property
     def basis(self):
@@ -141,17 +142,21 @@ class LocalGrade(nn.Module):
             return smooth_volume(lut, RENDER_SMOOTH_PASSES), smooth_volume(grid, RENDER_SMOOTH_PASSES), logits
         return lut, grid, logits
 
-    def _ungraded_top(self, lut, grid, source_linear, gain, weights=None, coeffs=None):
+    def _ungraded_top(self, lut, grid, source_linear, gain, weights=None, coeffs=None, detail=None):
         source = source_linear * gain
         if coeffs is not None:
-            source = source * recovery_multiplier(source_linear, *coeffs, gain, self.recover)
+            factor = recovery_multiplier(source_linear, *coeffs, gain, self.recover)
+            if detail is not None:
+                factor, neutral, share = keep_detail(source_linear, detail, gain, factor, self.highlight_detail)
+            source = source * factor
         base = shoulder(apply_lut(lut, log_encode(source)))
         guide = self.guide(base)
         if not self.regions:
             return apply_affine_grid(grid, guide, base)
         n = grid.shape[0]
         grids = grid.view(n, REGIONS, AFFINE, *grid.shape[2:])
-        return sum(weights[:, r : r + 1] * apply_affine_grid(grids[:, r], guide, base) for r in range(REGIONS))
+        graded = sum(weights[:, r : r + 1] * apply_affine_grid(grids[:, r], guide, base) for r in range(REGIONS))
+        return graded if detail is None else graded + share * (neutral - graded)
 
     def recovery_coeffs(self, linear):
         return base_coefficients(linear) if self.render_fixes and self.recover > 0 else None
@@ -174,8 +179,8 @@ class LocalGrade(nn.Module):
             lo, hi = (lo, mid) if too_bright(mid) else (mid, hi)
         return lo
 
-    def grade(self, lut, grid, source_linear, gain=1.0, weights=None, coeffs=None):
-        graded = self._ungraded_top(lut, grid, source_linear, gain, weights, coeffs)
+    def grade(self, lut, grid, source_linear, gain=1.0, weights=None, coeffs=None, detail=None):
+        graded = self._ungraded_top(lut, grid, source_linear, gain, weights, coeffs, detail)
         return hue_shoulder(graded) if self.render_fixes else shoulder(graded)
 
     def forward(self, linear, full=None, crop_box=None, mood=None, maps=None, crop_maps=None):

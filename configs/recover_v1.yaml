@@ -1,5 +1,6 @@
 extends: regions_v1
 recover_highlights: 1.0
+highlight_detail: 1.0
 texture: 0.3
 series_exposure: 0.7
 vignette: 0.15

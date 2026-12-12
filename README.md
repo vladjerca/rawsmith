@@ -16,7 +16,7 @@ uv sync
 1. **Decodes each RAW with its highlight range intact.** White balance no longer clips red and blue early, and channels the sensor clipped are rebuilt from the channels still in range and the colour of the nearest unclipped area (`rawsmith/data_prep/raw_decoder.py`).
 2. **Groups the shoot into series** by capture time and light level (`rawsmith/pipeline/series.py`).
 3. **Grades each photo** with a learned, image-adaptive 3D LUT plus a bilateral grid of local colour transforms, one each for sky, people and background, found by SegFormer. A mood preset sets the look (`rawsmith/models/local_grade.py`).
-4. **Pulls highlights like Lightroom's Highlights slider:** large bright areas come down and the texture on top of them stays (`rawsmith/models/recovery.py`). A second, output-side pull darkens bright skies and buildings, and leaves people alone so skin keeps its sheen.
+4. **Pulls highlights like Lightroom's Highlights slider:** large bright areas come down and the texture on top of them stays (`rawsmith/models/recovery.py`). A second, output-side pull darkens bright skies and buildings, and leaves people alone so skin keeps its sheen. In sunlit scenes, bright stone is also brought down before the colour work and blended with a neutral render, so marble keeps its detail and does not turn pink. Frames with a pale, bright sky skip this step.
 5. **Matches exposure across each series**, so a set reads evenly before colour work, the way you would sync exposure in Lightroom. A photo is never lifted into burned highlights.
 6. **Adds texture and a vignette** shaped after the training edits, shared across each series and kept off people near the frame edge (`rawsmith/pipeline/tone.py`).
 7. **Spots black-and-white opportunities:** pools of light in deep shadow with little colour story. Those photos also get a black-and-white version in `Edits/Black & White/` (`rawsmith/pipeline/bw.py`).
@@ -33,6 +33,7 @@ Profiles live in `configs/`. The CLI uses `recover_v1` unless `--profile` says o
 | `checkpoint` | The trained style model |
 | `mood` | Look preset: `natural`, `moody warm`, `bright airy`, `moody teal`, `golden`, or `auto` |
 | `recover_highlights` | RAW-side highlight pull, 0 to 1 |
+| `highlight_detail` | Detail kept in sunlit buildings and other bright backgrounds, 0 to 1 |
 | `highlights` | Output-side highlight pull on bright scenes, kept off people |
 | `texture` | Fine local contrast; 0.3 matches the training edits |
 | `series_exposure` | How far each photo moves toward its series' brightness, 0 to 1 |

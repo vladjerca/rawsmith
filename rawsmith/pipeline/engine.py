@@ -22,7 +22,7 @@ from rawsmith.models.registry import load_checkpoint
 from rawsmith.models.svdlut import SpatialLUT, apply_bilateral_grid, crop_grid
 from rawsmith.models.face_parsing import FaceParser
 from rawsmith.models.local_grade import LocalGrade
-from rawsmith.models.recovery import base_coefficients
+from rawsmith.models.recovery import DETAIL_EPS, DETAIL_SHARPNESS, HighlightDetail, base_coefficients, detail_need
 from rawsmith.models.regions import regions_to_weights
 from rawsmith.pipeline.bw import bw_score, pick_bw, to_black_and_white
 from rawsmith.pipeline.creative import CreativeLook
@@ -85,7 +85,7 @@ def upsample_rows(image, size, top, bottom):
 
 
 class Grader:
-    def __init__(self, checkpoint, device, backend="torch", mood=None, look_strength=1.0, highlights=0.0, creative=None, creative_strength=0.8, recover=0.0, texture=0.0, vignette=0.0):
+    def __init__(self, checkpoint, device, backend="torch", mood=None, look_strength=1.0, highlights=0.0, creative=None, creative_strength=0.8, recover=0.0, texture=0.0, vignette=0.0, highlight_detail=0.0):
         self.model, ckpt = load_checkpoint(checkpoint, device)
         self._gpu_lock = threading.RLock()
         self.highlights = highlights
@@ -101,6 +101,7 @@ class Grader:
         if self.local:
             self.model.render_fixes = True
             self.model.recover = recover
+            self.model.highlight_detail = highlight_detail
         self.use_mlx = backend == "mlx" and not self.spatial and not self.local
         self.device = device
 
@@ -144,8 +145,26 @@ class Grader:
             lut, grid, _ = self.model.fused(thumb)
         else:
             lut, _, guard = self.model.grade_params(thumb)
-        coeffs = self.model.recovery_coeffs(unit(full[..., ::half, ::half]).to(self.device)) if self.local else None
-        return {"lut": lut, "grid": grid, "guard": guard, "maps": maps, "coeffs": coeffs}
+        coeffs = detail = None
+        if self.local:
+            reduced = unit(full[..., ::half, ::half]).to(self.device)
+            coeffs = self.model.recovery_coeffs(reduced)
+            if coeffs is not None and maps is not None and self.model.highlight_detail > 0:
+                zones = regions_to_weights(maps)[:, :2]
+                need = detail_need(reduced, guard, zones)
+                if need > 0:
+                    detail = HighlightDetail(base_coefficients(reduced, DETAIL_EPS, DETAIL_SHARPNESS, maps[:, 1:2]), zones, need)
+        return {"lut": lut, "grid": grid, "guard": guard, "maps": maps, "coeffs": coeffs, "detail": detail}
+
+    def pull_guard(self, analysis, person):
+        """Where the finished picture's highlight pull stays off: people, and areas already brought down before the
+        colour tables."""
+        detail = analysis["detail"]
+        if detail is None:
+            return person
+        done = self.model.highlight_detail * detail.need * detail.zones[0].sum(0)
+        h, w = person.shape
+        return np.minimum(person + cv2.resize(done.cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR), 1)
 
     @torch.no_grad()
     def find_people(self, rgb8):
@@ -177,11 +196,11 @@ class Grader:
             return apply_lut_mlx(lut[0].cpu().numpy(), np.minimum(linear16.astype(np.float32) * (scale / 65535), 1) * float(gain))
         size = full.shape[2:]
         with self._gpu_lock:
-            image = self._grade_rows(full, unit, size, lut, grid, maps, coeffs, gain)
+            image = self._grade_rows(full, unit, size, lut, grid, maps, coeffs, gain, a["detail"])
         person = a.get("person")
         if person is None:
             person = a["person"] = self.person_map(maps, image)
-        image = pull_highlights(image, self.highlights, protect=person, out=image)
+        image = pull_highlights(image, self.highlights, protect=self.pull_guard(a, person), out=image)
         image = restore_texture(image, self.texture, out=image)
         image = add_vignette(image, self.vignette, person, vignette_need_override, out=image)
         if self.creative is not None:
@@ -189,7 +208,7 @@ class Grader:
                 image = self.creative(image, torch.from_numpy(person)[None, None] if person is not None else None)
         return image
 
-    def _grade_rows(self, full, unit, size, lut, grid, maps, coeffs, gain):
+    def _grade_rows(self, full, unit, size, lut, grid, maps, coeffs, gain, detail=None):
         """Grades a frame in bands of rows on the GPU. Callers hold the GPU lock: threads sharing Metal while one frees
         its memory pool can abort the process, and queueing every frame's bands at once multiplies that pool."""
         height, width = size
@@ -201,7 +220,8 @@ class Grader:
             if self.local:
                 weights = regions_to_weights(upsample_rows(maps, size, top, bottom)) if maps is not None else None
                 band_coeffs = [upsample_rows(c, size, top, bottom) for c in coeffs] if coeffs is not None else None
-                graded = self.model.grade(lut, crop_grid(grid, box), band, gain, weights, band_coeffs)
+                band_detail = HighlightDetail([upsample_rows(c, size, top, bottom) for c in detail.coeffs], upsample_rows(detail.zones, size, top, bottom), detail.need) if detail is not None else None
+                graded = self.model.grade(lut, crop_grid(grid, box), band, gain, weights, band_coeffs, band_detail)
             else:
                 graded = shoulder(apply_lut(lut, log_encode(band.clamp(max=1) * gain)))
                 if self.spatial:
@@ -315,7 +335,7 @@ class Engine:
         cv2.setNumThreads(1)
         self.settings = settings
         self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-        self.grader = Grader(ROOT / settings.profile["checkpoint"], self.device, settings.profile.get("lut_backend", "torch"), settings.profile.get("mood"), settings.profile.get("look_strength", 1.0), settings.profile.get("highlights", 0.0), settings.profile.get("creative_look"), settings.profile.get("creative_strength", 0.8), settings.profile.get("recover_highlights", 0.0), settings.profile.get("texture", 0.0), settings.profile.get("vignette", 0.0))
+        self.grader = Grader(ROOT / settings.profile["checkpoint"], self.device, settings.profile.get("lut_backend", "torch"), settings.profile.get("mood"), settings.profile.get("look_strength", 1.0), settings.profile.get("highlights", 0.0), settings.profile.get("creative_look"), settings.profile.get("creative_strength", 0.8), settings.profile.get("recover_highlights", 0.0), settings.profile.get("texture", 0.0), settings.profile.get("vignette", 0.0), settings.profile.get("highlight_detail", 0.0))
         self.portrait = settings.profile["portrait"] and settings.retouch > 0
         self._local = threading.local()
         self.skin_residual = self._load_skin_model(settings.profile.get("skin_model"))
