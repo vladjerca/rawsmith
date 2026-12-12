@@ -236,7 +236,7 @@ def apply_portrait(graded, parser, strength, skin_residual=None, person=None, ey
     for masks in parser.parse(graded, boxes):
         x0, y0, x1, y1 = masks.box
         graded[y0:y1, x0:x1] = retouch_capped(graded[y0:y1, x0:x1], masks, strength, skin_residual)
-        brighten_eye_whites(graded[y0:y1, x0:x1], masks.sclera, eye_whites)
+        brighten_eye_whites(graded[y0:y1, x0:x1], masks.sclera, masks.iris, eye_whites)
         count += 1
     return graded, count
 

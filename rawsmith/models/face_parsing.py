@@ -34,6 +34,23 @@ REGIONS = {
 }
 
 
+NOSE_TIP = 1
+HIDDEN_EYE_RATIO = 0.4
+
+
+def visible_eyes(points):
+    """Names of the eyes whose landmarks can be trusted. On a face turned far to the side the nose tip sits almost
+    over the far eye, which is then hidden and its landmarks are guesses."""
+    left, right = points[REGIONS["left_eye"]].mean(0), points[REGIONS["right_eye"]].mean(0)
+    axis = (right - left) / max(float(np.linalg.norm(right - left)), 1e-6)
+    to_left, to_right = (points[NOSE_TIP] - left) @ axis, (right - points[NOSE_TIP]) @ axis
+    if to_left < HIDDEN_EYE_RATIO * to_right:
+        return ["right"]
+    if to_right < HIDDEN_EYE_RATIO * to_left:
+        return ["left"]
+    return ["left", "right"]
+
+
 @dataclass
 class FaceMasks:
     box: tuple
@@ -96,8 +113,9 @@ class FaceParser:
             cv2.fillPoly(m, [pts[ids].astype(np.int32)], 255)
             return m
 
-        eyes = hull(["left_eye", "right_eye"])
-        iris = cv2.bitwise_and(hull(["left_iris", "right_iris"]), eyes)
+        sides = visible_eyes(pts)
+        eyes = np.maximum.reduce([hull([f"{side}_eye"]) for side in sides])
+        iris = cv2.bitwise_and(hull([f"{side}_iris" for side in sides]), eyes)
         sclera = cv2.subtract(eyes, iris)
         labels = self.segment(crop)
         oval = hull(["oval"])
