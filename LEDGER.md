@@ -26,6 +26,7 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 - **Vignette** 0.15, keeps mean brightness, spares highlights, kept off people, shared per series. Validation 11.81 to 11.70, test 9.67 to 9.72 (the test shoot has no vignette in its edits). The author's vignette is mostly a per-shoot choice (spread between shoots 0.117, inside a shoot 0.073).
 - **Skin redness** (`pipeline/skin.py`): faces came out at a median Lab a* of 23 against 17 in 537 faces of the author's edits. Switching steps off showed about two thirds of the excess in the learned base LUT, the rest in the look at strength 3 and the grids; highlights and texture add none. Skin on people is eased toward 18, after which the median is 18.2. This corrects the output; the cure is training with a skin term.
 - **Eye whites** (`pipeline/eyes.py`): the landmark outline covers lids and lashes too, so the sclera is picked inside it as the lighter, low-colour part. Lightness up to +28%, less for whites already above L 45 and none above 75; colour down to 35%. Iris markers are unreliable on steep views, so the iris is told apart by lightness. Skipped: the far eye on a face turned away, closed eyes (no iris at least 7 L darker than the white) and sunglasses. Checked on all 80 photos with faces.
+- **Framing** (`pipeline/framing.py`): general composition, not the author's crops. Turns of 0.5 to 3 degrees, when leaning walls agree with each other and on both sides of the frame; level lines only back walls up, because alone they follow roads and quays. Portraits: eyes to 0.34 of the height, body to a third or the middle. Other photos: 41 same-shape crops scored by the LAION predictor, taken when one beats the whole photo by 0.227. No crop may cut a person, move an edge up against one, change the aspect ratio or keep more than 87% of the area. People are found on the finished picture, because the RAW-side map missed a dark, blurred head. A face counts only away from the sides and in the upper 60% of its body: the detector took a passenger's hands for one. Others whom the frame already cuts off (other passengers on a boat) may be cropped out whole; if they cannot, a scene stays uncropped, because a crop would only make them larger. On the 227-photo shoot it frames 76 photos: 44 cropped, 32 only straightened; all were looked at. Photos near a threshold can flip between runs that differ by rounding alone.
 - **Black and white:** score = low-key share - 2.5 x colour story (90th-percentile chroma) - 0.5 x flat grey share + 0.1; best of each series if over 0.1, at most 5% of a shoot. Calibrated by eye; only one black-and-white edit exists in the training set.
 
 ## Speed and memory
@@ -43,6 +44,8 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 - Output-side highlight pull on skin: matte, foundation-like faces. It now skips people, with the person map snapped to picture edges (guided filter); the raw map left a bright halo around hair.
 - Borrowing colour from whatever unclipped pixel is nearest: a blown sky picked up the walls below it and banded cyan and pink.
 - Half-resolution skin smoothing: up to 20 levels off on a few face pixels.
+- Straightening by more than 3 degrees: levelled a sloping bridge and an arch. 4:5 crops for tall portraits: the author wants the shape kept.
+- TOPIQ as a second judge of crops: non-commercial licence, and it barely agreed with the LAION predictor (correlation 0.23).
 - A finishing step (contrast and saturation curve): the author called it burned.
 
 ## Verified vs not verified
@@ -53,7 +56,6 @@ Grade a whole shoot from RAW in the author's own Lightroom style: rich, creative
 ## Next steps
 
 - Retrain with skin scored on its own, then check whether the skin step still has work to do.
-- Auto-framing by general composition, not the author's crops. First test of straightening: corrections of 1 to 2 degrees look right, larger ones are often wrong (a sloping bridge, an arch), so only small turns backed by several edges.
 - Move the region-map and mood-clustering scripts into the repo.
 - Colour strength is still below the author's (chroma 7.6 against 13.7 on the test split), and the engine runs about 6 L darker in the centre than the author's edits.
 

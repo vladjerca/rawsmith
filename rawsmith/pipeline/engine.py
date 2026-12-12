@@ -26,6 +26,7 @@ from rawsmith.models.recovery import base_coefficients
 from rawsmith.models.regions import regions_to_weights
 from rawsmith.pipeline.bw import bw_score, pick_bw, to_black_and_white
 from rawsmith.pipeline.creative import CreativeLook
+from rawsmith.pipeline.framing import CropScorer, apply_frame, face_detector, find_frame
 from rawsmith.pipeline.memory import wait_for_memory, workers_for_budget
 from rawsmith.pipeline.series import SERIES_MAX_SHIFT_EV, group_series, read_shots, series_targets
 from rawsmith.pipeline.skin import ease_red_skin
@@ -146,6 +147,17 @@ class Grader:
         coeffs = self.model.recovery_coeffs(unit(full[..., ::half, ::half]).to(self.device)) if self.local else None
         return {"lut": lut, "grid": grid, "guard": guard, "maps": maps, "coeffs": coeffs}
 
+    @torch.no_grad()
+    def find_people(self, rgb8):
+        """Soft (h, w) person map of a finished picture; empty for models without regions."""
+        h, w = rgb8.shape[:2]
+        if not (self.local and self.model.regions):
+            return np.zeros((h, w), np.float32)
+        linear = torch.from_numpy((rgb8.astype(np.float32) / 255) ** 2.2).permute(2, 0, 1)[None]
+        with self._gpu_lock:
+            maps = self.model.segment(linear)
+        return cv2.resize(maps[0, 1].float().cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR)
+
     @staticmethod
     def person_map(maps, image):
         """Full-size (h, w) person map that follows the edges of the image, or None for models without regions."""
@@ -262,6 +274,7 @@ BURN_LEVEL = 0.93
 BURN_GROWTH = 1.25
 BURN_SLACK = 0.001
 BW_FOLDER = "Black & White"
+FRAMED_FOLDER = "Framed"
 
 
 def series_preview(path):
@@ -306,6 +319,14 @@ class Engine:
         self.portrait = settings.profile["portrait"] and settings.retouch > 0
         self._local = threading.local()
         self.skin_residual = self._load_skin_model(settings.profile.get("skin_model"))
+        self.framing = settings.profile.get("framing", False)
+        self.crop_scorer = CropScorer(self.device) if self.framing and CropScorer.available() else None
+
+    @property
+    def framing_detector(self):
+        if not hasattr(self._local, "framing_detector"):
+            self._local.framing_detector = face_detector()
+        return self._local.framing_detector
 
     @property
     def parser(self):
@@ -381,7 +402,7 @@ class Engine:
         output_dir.mkdir(parents=True, exist_ok=True)
         workers = workers_for_budget(self.settings.workers, self.settings.profile.get("memory_share", 0.5))
         self.settings = replace(self.settings, workers=workers)
-        stats = {"processed": 0, "faces": 0, "seconds": 0.0, "skipped": len(raws) - len(jobs), "workers": workers}
+        stats = {"processed": 0, "faces": 0, "seconds": 0.0, "skipped": len(raws) - len(jobs), "workers": workers, "framed": 0}
         start = time.time()
         plan = self._plan_shoot([raw for raw, _ in jobs], stats)
         stats_lock = threading.Lock()
@@ -417,6 +438,17 @@ class Engine:
                     bw_dest.parent.mkdir(parents=True, exist_ok=True)
                     write_jpeg(bw_dest, to_black_and_white(image), self.settings.jpeg_quality)
                     copier().copy(raw, bw_dest)
+                if self.framing:
+                    frame = find_frame(image, self.grader.find_people, self.framing_detector, self.crop_scorer, self.grader._gpu_lock)
+                    framed_dest = dest.parent / FRAMED_FOLDER / dest.name
+                    if frame.changes:
+                        framed_dest.parent.mkdir(parents=True, exist_ok=True)
+                        write_jpeg(framed_dest, apply_frame(image, frame), self.settings.jpeg_quality)
+                        copier().copy(raw, framed_dest)
+                        with stats_lock:
+                            stats["framed"] += 1
+                    else:
+                        framed_dest.unlink(missing_ok=True)
                 cache[str(dest)] = handle.digest
                 encode_queue.task_done()
             encode_queue.task_done()

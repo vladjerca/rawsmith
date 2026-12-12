@@ -20,7 +20,9 @@ uv sync
 5. **Matches exposure across each series**, so a set reads evenly before colour work, the way you would sync exposure in Lightroom. A photo is never lifted into burned highlights.
 6. **Adds texture and a vignette** shaped after the training edits, shared across each series and kept off people near the frame edge (`rawsmith/pipeline/tone.py`).
 7. **Spots black-and-white opportunities:** pools of light in deep shadow with little colour story. Those photos also get a black-and-white version in `Edits/Black & White/` (`rawsmith/pipeline/bw.py`).
-8. **Calms red skin and retouches portraits** (skin, eyes, teeth). Skin is eased only when a face is redder than faces in the training edits (`rawsmith/pipeline/skin.py`). The whites of the eyes get lighter and lose their colour cast (`rawsmith/pipeline/eyes.py`) and writes JPEGs with the original EXIF.
+8. **Calms red skin and retouches portraits** (skin, eyes, teeth). Skin is eased only when a face is redder than faces in the training edits (`rawsmith/pipeline/skin.py`). The whites of the eyes get lighter and lose their colour cast (`rawsmith/pipeline/eyes.py`).
+9. **Writes JPEGs** with the original EXIF.
+10. **Suggests better framing:** straightens small tilts when the walls in the photo agree, and crops by general rules of composition. Portraits put the eyes near the upper third; photos with no lead person are cropped only when a scoring model clearly prefers it. A crop never cuts into a person and never changes the aspect ratio. Framed versions go to `Edits/Framed/`, beside the full photos (`rawsmith/pipeline/framing.py`).
 
 ## Profiles
 
@@ -36,6 +38,7 @@ Profiles live in `configs/`. The CLI uses `recover_v1` unless `--profile` says o
 | `series_exposure` | How far each photo moves toward its series' brightness, 0 to 1 |
 | `vignette` | Corner darkening at full need; 0.15 by default |
 | `black_and_white` | Also write black-and-white versions of the best candidates |
+| `framing` | Also write straightened and cropped versions of the photos that gain from it |
 | `creative_look`, `creative_strength` | A `.cube` look on top, from `configs/looks/` |
 | `eye_whites` | How far the whites of the eyes are lightened and neutralised, 0 to 1 |
 | `memory_share` | Share of the free RAM a run may use, 0.5 by default; it sets how many photos run at once |
@@ -52,6 +55,8 @@ Profiles live in `configs/`. The CLI uses `recover_v1` unless `--profile` says o
 | YuNet face detector | OpenCV Zoo, mirrored in the release | MIT |
 | MediaPipe Face Landmarker | Google, mirrored in the release | Apache-2.0 |
 | EasyPortrait skin and teeth segmentation | ONNX export, mirrored in the release | Apache-2.0 |
+| CLIP ViT-L/14 (judges crops, 1.7 GB) | Hugging Face `openai/clip-vit-large-patch14`, downloaded on your machine | MIT |
+| LAION aesthetic predictor (head on CLIP) | GitHub `christophschuhmann/improved-aesthetic-predictor`, downloaded on your machine | Apache-2.0 |
 
 ## Training your own style
 
